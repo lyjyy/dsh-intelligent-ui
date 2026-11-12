@@ -41,6 +41,7 @@ dsh plugin add github:lyjyy/dsh-intelligent-ui
 - **每块作答面板底部都有一个自由备注框**，答案落在 `values.user_note`。选项不合意时不必勉强挑「最不坏的那个」，直接说真正想要什么。
 - **填到一半不会丢**：切换页面或刷新回来，面板原样还在（存在浏览器 `localStorage`，7 天过期）。注意它救不了「重启 DSH」——那个换端口后是另一个存储桶。
 - **必填项在面板这一侧校验**：空着点提交不会发出去，缺哪几项会列出来。
+- **作答后是结构化摘要，不是一段 JSON**：每个问题一行，左边是字段名的胶囊小标签，右边是你选的内容；数字右对齐成列，长备注折成一行点开看全文，原始 JSON 收在 `⧉` 后面。
 
 
 ## 在 `run_code`（PTC）里用面板
@@ -100,7 +101,7 @@ const answer = await tools.interactive_ui_wait({ callId: opened.callId, timeout_
 
 ```bash
 node test/selftest.mjs         # host 52 项
-node test/client.selftest.mjs  # client 70 项
+node test/client.selftest.mjs  # client 73 项
 node test/screenshot.mjs       # 截图基线比对（需本机 Chrome）
 node test/preview.mjs          # 生成 docs/preview.html 离线预览页
 ```
@@ -111,7 +112,7 @@ node test/preview.mjs          # 生成 docs/preview.html 离线预览页
 
 ## 版本
 
-当前 **0.13.0**。历史版本见 [Releases](https://github.com/lyjyy/dsh-intelligent-ui/releases)。
+当前 **0.14.0**。历史版本见 [Releases](https://github.com/lyjyy/dsh-intelligent-ui/releases)。
 
 ## 许可证
 

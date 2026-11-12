@@ -405,6 +405,55 @@ step('the raw JSON stays reachable through the copy button', () => {
 	assert.equal(button.props.title, '复制答案 JSON')
 })
 
+step('a long free-text answer folds behind a marker, a short one stays inline', () => {
+	const { LONG_TEXT_CHARS } = mod.__selftest
+	assert.equal(typeof LONG_TEXT_CHARS, 'number', 'the fold threshold is exported so this test can pin it')
+	const elements = [{ kind: 'textarea', id: 'why', label: 'Why' }]
+	const long = 'x'.repeat(LONG_TEXT_CHARS + 30)
+	const folded = renderWith({ status: 'answered', spec: { elements }, action: 'submit', values: { why: long } })
+	assert.ok(classNames(folded).includes('iui-ans-fold'), 'a long answer gets the fold wrapper')
+	assert.ok(textOf(folded).includes('展开全文 · ' + long.length + ' 字'), 'the marker counts the characters')
+	assert.ok(flatten(folded).some((node) => node.props?.className === 'iui-ans-block'), 'the full text is inside the folded block')
+	assert.ok(!flatten(folded).some((node) => node.props?.className === 'iui-ans-text'), 'and not also rendered inline')
+
+	const short = 'x'.repeat(LONG_TEXT_CHARS - 40)
+	const inline = renderWith({ status: 'answered', spec: { elements }, action: 'submit', values: { why: short } })
+	assert.ok(!classNames(inline).includes('iui-ans-fold'), 'a short answer is not folded')
+	assert.ok(textOf(inline).includes(short), 'it is simply shown')
+})
+
+step('numeric answers are marked for right alignment, text and choices are not', () => {
+	const elements = [
+		{ kind: 'slider', id: 'replicas', label: 'Replicas', min: 1, max: 10 },
+		{ kind: 'number', id: 'qty', label: 'Qty' },
+		{ kind: 'input', id: 'note', label: 'Note' },
+	]
+	const tree = renderWith({ status: 'answered', spec: { elements }, action: 'submit', values: { replicas: 7, qty: 3, note: 'ok' } })
+	const cells = flatten(tree).filter((node) => typeof node.props?.className === 'string' && node.props.className.split(/\s+/).includes('iui-ans-v'))
+	assert.equal(cells.length, 3, 'one value cell per answered row')
+	assert.deepEqual(cells.map((node) => node.props.className.includes('is-num')), [true, true, false], 'only the numeric rows are right-aligned')
+})
+
+step('the pill labels keep the note row semantics intact', () => {
+	const noteSpec = {
+		elements: [
+			{ kind: 'radio', id: 'env', label: 'Target', options: [{ value: 'prod', label: 'Production' }] },
+			{ kind: 'textarea', id: 'user_note', label: '备注' },
+		],
+	}
+	const filled = renderWith({ status: 'answered', spec: noteSpec, action: 'submit', values: { env: 'prod', user_note: '其实我要 eu' } })
+	const pills = flatten(filled)
+		.filter((node) => typeof node.props?.className === 'string' && node.props.className.split(/\s+/).includes('iui-ans-k'))
+		.map((node) => textOf(node))
+	assert.deepEqual(pills, ['Target', '备注'], 'every row key is a pill, in spec order')
+
+	const empty = renderWith({ status: 'answered', spec: noteSpec, action: 'submit', values: { env: 'prod', user_note: '' } })
+	const emptyPills = flatten(empty)
+		.filter((node) => typeof node.props?.className === 'string' && node.props.className.split(/\s+/).includes('iui-ans-k'))
+		.map((node) => textOf(node))
+	assert.deepEqual(emptyPills, ['Target'], 'an empty note leaves no pill behind')
+})
+
 step('unknown widget kinds render nothing instead of throwing', () => {
 	const tree = renderWith({ status: 'pending', spec: { elements: [{ kind: 'bogus' }, 'nope', null] } })
 	assert.ok(classNames(tree).includes('iui-panel'))

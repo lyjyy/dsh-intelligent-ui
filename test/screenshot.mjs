@@ -149,7 +149,11 @@ function buildHtml(theme, css, historyBody) {
 		let markup = render(css.answerSummary(testCase.spec, testCase.action, testCase.values, testCase.button ?? ''))
 		// The folded state is the default; `open` replays what a click reveals.
 		if (testCase.open === true) markup = markup.replace('<details class="iui-ans-details">', '<details class="iui-ans-details" open>')
-		return `\t<section class="sb-case"><p class="sb-label">${testCase.name}</p><div class="sb-panel">${markup}</div></section>`
+		/* `iui-panel` is not decoration: every `--iui-*` token is declared on it, and
+		 * the answered summary is rendered inside one in production. Without the class
+		 * the pills, slider bars and chip fills resolve to nothing and the baseline
+		 * quietly stops being a picture of the real thing. */
+		return `\t<section class="sb-case"><p class="sb-label">${testCase.name}</p><div class="sb-panel iui-panel">${markup}</div></section>`
 	}).join('\n')
 
 	return `<!doctype html>

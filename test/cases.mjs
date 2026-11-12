@@ -86,6 +86,28 @@ export const ANSWERED = [
 		values: { proj: { one: { name: 'dsh-intelligent-ui' }, two: { size: '大' } } },
 	},
 	{
+		name: 'answered · 长备注（折成一行 + 展开全文）',
+		open: true,
+		spec: {
+			title: '今晚发不发？',
+			elements: [
+				{ kind: 'radio', id: 'go', label: '结论', options: [{ value: 'ship', label: '发' }, { value: 'hold', label: '再等等' }] },
+				{ kind: 'slider', id: 'hour', label: '几点', min: 0, max: 23, unit: ' 点' },
+				{ kind: 'textarea', id: 'user_note', label: '备注' },
+			],
+		},
+		action: 'submit',
+		values: {
+			go: 'hold',
+			hour: 21,
+			user_note:
+				'周五晚上发，别赶周一早上。灰度先给内部三个人，观察 30 分钟再放全量；' +
+				'如果错误率超过 0.5% 就回滚，回滚脚本我已经放在 scripts/rollback.sh，' +
+				'跑之前记得先确认上一版镜像还在 registry 里，不在就先别动线上。' +
+				'另外发布公告请在群里先发一条，别让客服从用户那边才知道。',
+		},
+	},
+	{
 		name: 'answered · 点了快捷按钮（没有可折叠的行）',
 		spec: { title: '继续吗？', elements: [{ kind: 'text', text: '也可以什么都不选，直接点按钮。' }, { kind: 'button', id: 'retry', label: '重试' }] },
 		action: 'button',
