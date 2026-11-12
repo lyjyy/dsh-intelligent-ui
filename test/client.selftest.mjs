@@ -836,6 +836,80 @@ step('the composer control is a reload button', () => {
 	assert.equal(node.props.children, '⟳')
 })
 
+
+step('pollDelay backs off and caps; a finished call stops polling sooner than a live one', () => {
+	const { pollDelay, pollAllowed, POLL_MAX_DELAY, POLL_ATTEMPTS } = mod.__selftest
+	assert.equal(pollDelay(1, true), 400)
+	assert.equal(pollDelay(2, true), 800)
+	assert.equal(pollDelay(3, true), 1600)
+	assert.equal(pollDelay(4, true), POLL_MAX_DELAY, 'the live path saturates at the ceiling')
+	assert.equal(pollDelay(99, true), POLL_MAX_DELAY, 'and never exceeds it')
+	assert.equal(pollDelay(1, false), 400)
+	assert.equal(pollDelay(9, false), 400, 'a finished call keeps the flat interval')
+	assert.equal(pollAllowed(POLL_ATTEMPTS + 1, true), true, 'a live call never gives up')
+	assert.equal(pollAllowed(POLL_ATTEMPTS + 1, false), false, 'a finished call does')
+	assert.equal(pollAllowed(1, false), true)
+})
+
+step('a live panel keeps polling when the record is not there yet', () => {
+	const originalFetch = globalThis.fetch
+	const originalWindow = globalThis.window
+	const originalEffect = React.useEffect
+	let calls = 0
+	const scheduled = []
+	const resolved = (value) => ({
+		then(onOk) {
+			if (typeof onOk !== 'function') return resolved(value)
+			try {
+				const next = onOk(value)
+				return next !== null && typeof next === 'object' && typeof next.then === 'function' ? next : resolved(next)
+			} catch (error) {
+				return resolved(undefined)
+			}
+		},
+	})
+	globalThis.window = {
+		__ModuleLoader__: originalWindow.__ModuleLoader__,
+		setTimeout: (fn, delay) => { scheduled.push(delay); return scheduled.length },
+		clearTimeout: () => {},
+	}
+	// This harness has no scheduler, so run each effect body as React would on mount.
+	React.useEffect = (fn) => { try { fn() } catch (error) { /* asserted elsewhere */ } }
+	// The host has no record yet: every poll answers "unknown".
+	globalThis.fetch = () => {
+		calls += 1
+		return resolved({ ok: true, json: () => resolved({ status: 'unknown' }) })
+	}
+	try {
+		stateQueue.length = 0
+		stateQueue.push(null, {}, { current: {} }, false, '')
+		const tree = registrations[0].component({ callId: 'call-live', toolName: 'interactive_ui', phase: 'start' })
+		assert.ok(textOf(tree).includes('Opening'), 'a panel with no record yet reads as opening, not as an error')
+		assert.ok(calls >= 1, 'it did poll the host')
+		assert.ok(scheduled.length >= 1, 'and scheduled another poll instead of giving up')
+		assert.ok(scheduled[0] <= mod.__selftest.POLL_MAX_DELAY, 'the retry delay stays under the ceiling')
+	} finally {
+		React.useEffect = originalEffect
+		globalThis.fetch = originalFetch
+		globalThis.window = originalWindow
+	}
+})
+
+step('a panel closed without an answer keeps its widgets and says why', () => {
+	const closed = { status: 'answered', action: 'cancelled', reason: 'deadline', values: {}, button: '', spec }
+	stateQueue.length = 0
+	stateQueue.push(closed, mod.__selftest.initialValues(spec), { current: {} }, false, '')
+	const tree = registrations[0].component({ callId: 'call-closed', toolName: 'interactive_ui', phase: 'result' })
+	const names = classNames(tree)
+	const rendered = textOf(tree)
+	assert.ok(names.includes('iui-body'), 'the widgets are still drawn')
+	assert.ok(names.includes('iui-field'), 'a widget field is rendered')
+	assert.ok(rendered.includes('截止时间'), 'it names the deadline as the cause')
+	assert.ok(rendered.includes('已关闭'), 'and says the panel is closed')
+	assert.ok(names.includes('iui-ans-head'), 'the verdict row is kept')
+	assert.ok(names.includes('iui-hint'), 'the footer is the closed hint, not the button row')
+})
+
 step('publishedRev picks this package out of the boot graph', () => {
 	assert.equal(mod.__selftest.publishedRev({ entries: [{ id: 'other', rev: 'a' }] }), null)
 	assert.equal(mod.__selftest.publishedRev({ entries: [{ id: 'dsh-intelligent-ui', rev: 'r1' }] }), 'r1')

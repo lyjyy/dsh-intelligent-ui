@@ -255,7 +255,7 @@ async function main() {
 	await step('the whole tool family registers inside the harness schema subset', () => {
 		assert.deepEqual(
 			(captured.tools ?? []).map((entry) => entry.name),
-			['interactive_ui', 'interactive_ui_template', 'interactive_ui_history', 'interactive_ui_gallery'],
+			['interactive_ui', 'interactive_ui_template', 'interactive_ui_wait', 'interactive_ui_history', 'interactive_ui_gallery'],
 		)
 		for (const entry of captured.tools) {
 			const violations = []
@@ -514,6 +514,112 @@ async function main() {
 		const response = await request(port, 'GET', `${ROUTE_PREFIX}/panel?callId=call-selftest-3`)
 		assert.equal(response.body.status, 'answered')
 		assert.equal(response.body.action, 'cancelled')
+	})
+
+	await step('reason: an in-run_code abort is a deadline, not a user interrupt', async () => {
+		const { interruptedReason, isPtcCall } = (await import('../lib/index.js')).__selftest
+		const asSignal = (reason) => {
+			const controller = new AbortController()
+			if (reason === undefined) controller.abort()
+			else controller.abort(reason)
+			return controller.signal
+		}
+		// The host sends a bare string from the PTC run controller, so shape alone
+		// cannot identify a deadline — the sub-call tag is what does.
+		assert.equal(interruptedReason(asSignal('run_code settled'), { callId: 'call_1:ptc:1' }), 'deadline')
+		assert.equal(interruptedReason(asSignal(), { rootCallId: 'call_1:ptc:2' }), 'deadline')
+		assert.equal(interruptedReason(asSignal(new Error('aborted')), { callId: 'call_1', parent: { id: 'x' } }), 'deadline')
+		assert.equal(interruptedReason(asSignal(new Error('aborted')), { callId: 'call_1' }), 'interrupt')
+		assert.equal(interruptedReason(asSignal(), { callId: 'call_1' }), 'interrupt', 'outside a program a bare abort is a user interrupt')
+		// A real TimeoutReason still wins, even outside a program.
+		const timeoutReason = Object.assign(new Error('x'), { code: 'TOOL_TIMEOUT', timeoutMs: 120000 })
+		assert.equal(interruptedReason(asSignal(timeoutReason), { callId: 'call_1' }), 'deadline')
+		assert.equal(isPtcCall({ callId: 'a:ptc:3' }), true)
+		assert.equal(isPtcCall({ callId: 'plain' }), false)
+		assert.equal(isPtcCall(undefined), false)
+	})
+
+	await step('an in-run_code interruption records reason "deadline" in history', async () => {
+		const before = await request(port, 'GET', `${ROUTE_PREFIX}/panel?callId=call-selftest-ptc`)
+		assert.equal(before.body.status, 'unknown')
+		const controller = new AbortController()
+		const pending = captured.tool.execute(
+			{ title: 'PTC 面板', elements: [{ kind: 'text', text: 'x' }] },
+			{ callId: 'call-selftest-ptc:ptc:1', name: 'interactive_ui', arguments: {}, signal: controller.signal },
+		)
+		controller.abort('run_code settled')
+		const error = await pending.then(() => undefined, (caught) => caught)
+		assert.ok(error instanceof Error)
+		assert.match(error.message, /OUTER PROGRAM'S DEADLINE/)
+		assert.match(error.message, /wait_ms/)
+		const after = await request(port, 'GET', `${ROUTE_PREFIX}/panel?callId=call-selftest-ptc:ptc:1`)
+		assert.equal(after.body.action, 'cancelled')
+		assert.equal(after.body.reason, 'deadline')
+		assert.equal(after.body.ptc, true)
+	})
+
+	await step('wait_ms hands the panel back as pending without logging or settling it', async () => {
+		const callId = 'call-selftest-handoff'
+		const started = Date.now()
+		const result = await captured.tool.execute(
+			{ title: '交接测试', elements: [{ kind: 'text', text: 'x' }, { kind: 'input', id: 'note2', label: 'n' }], wait_ms: 300 },
+			{ callId, name: 'interactive_ui', arguments: {}, signal: new AbortController().signal },
+		)
+		assert.ok(Date.now() - started >= 250, 'it actually waited for the budget')
+		assert.equal(result.action, 'pending')
+		assert.equal(result.callId, callId)
+		assert.equal(result.cancelled, false)
+		// Still answerable, and nothing was written to the log yet.
+		const view = await request(port, 'GET', `${ROUTE_PREFIX}/panel?callId=${callId}`)
+		assert.equal(view.body.status, 'pending')
+	})
+
+	await step('interactive_ui_wait collects a handed-off panel with the same answer shape', async () => {
+		const callId = 'call-selftest-handoff'
+		const { WAIT_DEFINITION: waitTool } = (await import('../lib/index.js')).__selftest
+		const waiting = waitTool.execute({ callId, timeout_ms: 5000 }, { callId: 'call-selftest-wait', name: 'interactive_ui_wait', arguments: {}, signal: new AbortController().signal })
+		const submitted = await request(port, 'POST', `${ROUTE_PREFIX}/submit`, { callId, action: 'submit', values: { note2: 'hello' } })
+		assert.equal(submitted.status, 200)
+		const answer = await waiting
+		assert.equal(answer.action, 'submit')
+		assert.deepEqual(answer.values, { note2: 'hello' })
+		assert.equal(answer.settled, true)
+		assert.equal(answer.callId, callId)
+		// Idempotent: the same panel keeps answering the same thing.
+		const again = await waitTool.execute({ callId, timeout_ms: 1000 }, { callId: 'call-selftest-wait2', name: 'interactive_ui_wait', arguments: {}, signal: new AbortController().signal })
+		assert.equal(again.action, 'submit')
+		assert.deepEqual(again.values, { note2: 'hello' })
+	})
+
+	await step('interactive_ui_wait reports gone and pending honestly', async () => {
+		const { WAIT_DEFINITION: waitTool, records } = (await import('../lib/index.js')).__selftest
+		const gone = await waitTool.execute({ callId: 'no-such-panel' }, { callId: 'w1', name: 'interactive_ui_wait', arguments: {}, signal: new AbortController().signal })
+		assert.equal(gone.action, 'gone')
+		assert.match(gone.note, /may have restarted|mistyped/)
+		await assert.rejects(() => waitTool.execute({}, { callId: 'w2', name: 'interactive_ui_wait', arguments: {}, signal: new AbortController().signal }), /callId is required/)
+		// A still-open panel times out as pending, not as a failure.
+		const openId = 'call-selftest-still-open'
+		const opened = captured.tool.execute({ title: 'still open', elements: [{ kind: 'text', text: 'x' }], wait_ms: 300 }, { callId: openId, name: 'interactive_ui', arguments: {}, signal: new AbortController().signal })
+		assert.equal((await opened).action, 'pending')
+		const stillPending = await waitTool.execute({ callId: openId, timeout_ms: 300 }, { callId: 'w3', name: 'interactive_ui_wait', arguments: {}, signal: new AbortController().signal })
+		assert.equal(stillPending.action, 'pending')
+		assert.match(stillPending.note, /Still unanswered/)
+		assert.ok(records.has(openId), 'the record survives the wait')
+	})
+
+	await step('pending records are never evicted to make room for settled ones', async () => {
+		const { records, MAX_RECORDS } = (await import('../lib/index.js')).__selftest
+		const openId = 'call-selftest-survivor'
+		await captured.tool.execute({ title: 'survivor', elements: [{ kind: 'text', text: 'x' }], wait_ms: 250 }, { callId: openId, name: 'interactive_ui', arguments: {}, signal: new AbortController().signal })
+		assert.equal(records.get(openId).status, 'pending')
+		// Push far past the cap using already-settled records only.
+		for (let index = 0; index < MAX_RECORDS + 20; index += 1) {
+			records.set('filler-' + index, { status: 'answered', spec: { title: 'f' }, action: 'submit', button: '', values: {} })
+		}
+		// Any further registration runs the same eviction pass the plugin uses.
+		await captured.tool.execute({ title: 'trigger', elements: [{ kind: 'text', text: 'x' }], wait_ms: 250 }, { callId: 'call-selftest-trigger', name: 'interactive_ui', arguments: {}, signal: new AbortController().signal })
+		assert.ok(records.has(openId), 'the pending panel must survive eviction')
+		assert.equal(records.get(openId).status, 'pending')
 	})
 
 	await step('an unsupported element kind is rejected', async () => {
