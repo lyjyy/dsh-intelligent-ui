@@ -120,11 +120,238 @@ step('apply() registers the panel view for every panel-producing tool', () => {
 
 step('apply() puts an always-available reload button next to the composer', () => {
 	const composer = registrations.filter((entry) => entry.definition.name === 'conversation.input.right')
-	assert.equal(composer.length, 1, 'exactly one composer registration')
-	assert.equal(composer[0].definition.id, 'intelligent-ui-reload')
-	assert.equal(typeof composer[0].component, 'function')
-	const label = textOf(composer[0].component({}))
+	assert.equal(composer.length, 2, 'the pending badge and the reload button share the composer row')
+	const reload = composer.find((entry) => entry.definition.id === 'intelligent-ui-reload')
+	const badge = composer.find((entry) => entry.definition.id === 'intelligent-ui-pending')
+	assert.ok(reload, 'the reload button is registered')
+	assert.ok(badge, 'the pending badge is registered')
+	assert.equal(typeof reload.component, 'function')
+	assert.equal(typeof badge.component, 'function')
+	const label = textOf(reload.component({}))
 	assert.ok(label.includes('⟳'), 'the composer control is the reload glyph')
+	// The badge is silent until a panel is actually waiting: no pending panels
+	// means it renders nothing at all, so it costs no space in the normal case.
+	assert.equal(badge.component({}), null, 'the badge renders nothing while nothing is pending')
+})
+
+step('the pending badge names the newest unanswered panel and forgets it', () => {
+	const badge = registrations.filter((entry) => entry.definition.id === 'intelligent-ui-pending')[0]
+	const t = mod.__selftest
+	assert.equal(t.pendingLabel(), '', 'no panels, no label')
+	assert.equal(badge.component({}), null, 'nothing pending means nothing rendered')
+
+	let fired = 0
+	const unsubscribe = t.subscribePending(() => { fired++ })
+
+	// Two panels wait; the host sends them newest-first, so the badge names the
+	// newest one and mentions the backlog.
+	t.applyPending({ ok: true, count: 2, pending: [
+		{ callId: 'new', title: '要重启吗' },
+		{ callId: 'old', title: '选个方向' },
+	] })
+	assert.equal(t.pendingLabel(), '要重启吗 等 2 个')
+	assert.equal(fired, 1, 'a change wakes the badge once')
+	stateQueue.length = 0
+	const tree = badge.component({})
+	assert.ok(tree !== null, 'a waiting panel renders the badge')
+	assert.equal(tree.type, 'button')
+	assert.ok(textOf(tree).includes('要重启吗'), 'the badge carries the panel title')
+
+	// The same poll result again is not a new event: no re-flash, no re-wake.
+	t.applyPending({ ok: true, count: 2, pending: [
+		{ callId: 'new', title: '要重启吗' },
+		{ callId: 'old', title: '选个方向' },
+	] })
+	assert.equal(fired, 1, 'an unchanged poll result stays quiet')
+
+	// Answering one leaves the other, and the label follows.
+	t.applyPending({ ok: true, count: 1, pending: [{ callId: 'old', title: '选个方向' }] })
+	assert.equal(t.pendingLabel(), '选个方向')
+	assert.equal(fired, 2, 'a shrinking list wakes the badge')
+
+	t.applyPending({ ok: true, count: 0, pending: [] })
+	assert.equal(badge.component({}), null, 'the last answer hides the badge again')
+	assert.equal(fired, 3)
+
+	// A malformed poll result is ignored rather than rendered as a broken badge.
+	t.applyPending({ ok: true, count: 3, pending: ['junk', { title: 'no id' }, null] })
+	assert.equal(badge.component({}), null, 'entries without a callId are dropped')
+
+	unsubscribe()
+	t.applyPending({ ok: true, count: 1, pending: [{ callId: 'after', title: '晚了' }] })
+	assert.equal(fired, 3, 'an unsubscribed listener is never called again')
+	t.applyPending({ ok: true, count: 0, pending: [] })
+})
+
+step('the badge speaks only for the session this page shows', () => {
+	const badge = registrations.filter((entry) => entry.definition.id === 'intelligent-ui-pending')[0]
+	const t = mod.__selftest
+
+	// Two sessions each have a panel waiting. The route is global; the page is not.
+	t.applyPending({ ok: true, count: 2, pending: [
+		{ callId: 'here', title: '我这个会话', sessionId: 'sess-A' },
+		{ callId: 'elsewhere', title: '别的会话', sessionId: 'sess-B' },
+	] })
+	stateQueue.length = 0
+	const mine = badge.component({ sessionId: 'sess-A' })
+	assert.ok(mine !== null, 'this session has a panel, so the badge shows')
+	assert.ok(textOf(mine).includes('我这个会话'), 'it names this session’s panel')
+	assert.equal(textOf(mine).includes('别的会话'), false, 'the other session’s panel never leaks in')
+
+	// The session that owns nothing shows nothing, even while the route reports a panel.
+	stateQueue.length = 0
+	assert.equal(badge.component({ sessionId: 'sess-C' }), null, 'a session with no panel stays quiet')
+
+	// Entries with no sessionId at all (an older host) are kept: showing a panel
+	// beats silently hiding it.
+	t.applyPending({ ok: true, count: 1, pending: [{ callId: 'unknown', title: '没有会话号' }] })
+	stateQueue.length = 0
+	const legacy = badge.component({ sessionId: 'sess-A' })
+	assert.ok(legacy !== null, 'a session-less entry is still rendered')
+
+	assert.deepEqual(
+		t.pendingForSession('sess-A', [
+			{ callId: 'a', sessionId: 'sess-A' },
+			{ callId: 'b', sessionId: 'sess-B' },
+			{ callId: 'c' },
+			'junk',
+		]).map((entry) => entry.callId),
+		['a', 'c'],
+		'filtering keeps my panels and session-less ones, and drops junk',
+	)
+
+	t.applyPending({ ok: true, count: 0, pending: [] })
+})
+
+step('a panel that arrives while the page is open rings once', () => {
+	const t = mod.__selftest
+
+	// Without WebAudio every cue reports itself as silent, and the bookkeeping
+	// above it still has to be right.
+	assert.equal(t.chime(), false, 'no WebAudio means the arrival cue is silent')
+	assert.equal(t.settleChime(), false, 'no WebAudio means the done cue is silent')
+	assert.equal(typeof t.unlockAudio(), 'function', 'the audio unlock always hands back a cleanup')
+
+	// A stub context that records what each cue asked it to play.
+	const played = []
+	class FakeAudioContext {
+		constructor() {
+			this.state = 'running'
+			this.currentTime = 10
+			this.destination = {}
+		}
+		createOscillator() {
+			const osc = {
+				type: '',
+				hertz: 0,
+				frequency: { setValueAtTime: (value) => { osc.hertz = value } },
+				connect() {},
+				disconnect() {},
+				start() {},
+				stop() {},
+				onended: null,
+			}
+			played.push(osc)
+			return osc
+		}
+		createGain() {
+			return {
+				gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+				connect() {},
+				disconnect() {},
+			}
+		}
+	}
+	globalThis.window.AudioContext = FakeAudioContext
+	try {
+		// Earlier steps already polled, so start from a page that has never seen
+		// a panel: the primer rule only exists once per page load.
+		t.resetAnnounce()
+
+		// The first poll of a freshly loaded page is a primer: a panel that was
+		// already waiting must not ring, because the user did not walk away.
+		t.applyPending({ ok: true, pending: [{ callId: 'was-there', title: '早就等着' }] })
+		assert.equal(played.length, 0, 'a panel that predates this page stays silent (got ' + played.length + ')')
+
+		// A panel that opens while the page is open rings, once, with the pair
+		// that goes up.
+		t.applyPending({ ok: true, pending: [
+			{ callId: 'was-there', title: '早就等着' },
+			{ callId: 'new-one', title: '刚出现的' },
+		] })
+		assert.equal(played.length, 2, 'an arrival plays a two-note cue (got ' + played.length + ')')
+		assert.deepEqual(played.map((osc) => osc.hertz), [880, 1318.51], 'the arrival cue rises')
+
+		// The same panel on a later poll is old news.
+		t.applyPending({ ok: true, pending: [
+			{ callId: 'was-there', title: '早就等着' },
+			{ callId: 'new-one', title: '刚出现的' },
+		] })
+		assert.equal(played.length, 2, 'the same panel never rings twice')
+
+		// Answered panels are forgotten, so a reused callId can ring again.
+		t.applyPending({ ok: true, pending: [] })
+		assert.equal(played.length, 2, 'answering a panel plays nothing of its own')
+		t.applyPending({ ok: true, pending: [{ callId: 'new-one', title: '又来了' }] })
+		assert.equal(played.length, 4, 'a callId that comes back rings again')
+
+		// The done cue is a different pair, and it falls, so "recorded" cannot be
+		// mistaken for "another panel needs you".
+		played.length = 0
+		assert.equal(t.settleChime(), true, 'the done cue can play')
+		assert.deepEqual(played.map((osc) => osc.hertz), [1318.51, 987.77], 'the done cue falls')
+	} finally {
+		delete globalThis.window.AudioContext
+		t.applyPending({ ok: true, pending: [] })
+	}
+})
+
+step('the title blinks only while the page is hidden', () => {
+	const t = mod.__selftest
+	// No document at all: nothing to read, nothing to blink, nothing thrown.
+	assert.equal(t.pageHidden(), false, 'no document means no hidden page')
+
+	const ticks = []
+	const timers = { setInterval: (fn) => ticks.push(fn), clearInterval: () => {} }
+	Object.assign(globalThis.window, timers)
+	globalThis.document = {
+		title: 'DeepSeek Harness',
+		visibilityState: 'visible',
+		addEventListener() {},
+		removeEventListener() {},
+	}
+	try {
+		// Visible with a panel waiting: the badge is the reminder, the title must
+		// stay still — blinking while the user is looking at the page is noise.
+		t.applyPending({ ok: true, pending: [{ callId: 'h1', title: 'hidden test', sessionId: 'sess-H', at: 1 }] })
+		assert.equal(globalThis.document.title, 'DeepSeek Harness', 'a visible page keeps its title')
+		assert.equal(ticks.length, 0, 'a visible page starts no timer')
+
+		// Hidden with a panel waiting: the title starts blinking, which is also
+		// what a window's taskbar button mirrors.
+		globalThis.document.visibilityState = 'hidden'
+		t.syncTitleFlash()
+		assert.equal(ticks.length, 1, 'a hidden page starts the blink')
+		ticks[0]()
+		assert.equal(globalThis.document.title, '● DeepSeek Harness', 'the blink marks the title')
+		ticks[0]()
+		assert.equal(globalThis.document.title, 'DeepSeek Harness', 'and clears it again')
+
+		// Coming back stops it, even though the panel still waits.
+		globalThis.document.visibilityState = 'visible'
+		t.syncTitleFlash()
+		assert.equal(globalThis.document.title, 'DeepSeek Harness', 'returning to the page restores the title')
+
+		// Answering the last panel stops it too, from either state.
+		globalThis.document.visibilityState = 'hidden'
+		t.applyPending({ ok: true, pending: [] })
+		assert.equal(globalThis.document.title, 'DeepSeek Harness', 'no waiting panel means no blink')
+	} finally {
+		delete globalThis.document
+		delete globalThis.window.setInterval
+		delete globalThis.window.clearInterval
+		t.applyPending({ ok: true, pending: [] })
+	}
 })
 
 /* ------------------------------------------------------------------ *
@@ -1303,6 +1530,213 @@ await step('draft: a saved draft overrides only what it holds', () => {
 	} finally {
 		delete globalThis.localStorage
 	}
+})
+
+step('the dock moves a waiting panel to the composer and keeps it reachable', () => {
+	const selftest = mod.__selftest
+
+	// No anchor mounted (a host without the overlay slot): docking is off and
+	// every panel keeps rendering in the stream, exactly as before.
+	selftest.resetDock()
+	assert.equal(selftest.dockTakes('call-1'), false, 'no anchor means no docking')
+
+	// With an anchor the panel is docked, unless the user asked to keep it in
+	// the stream.
+	const anchor = {}
+	selftest.addDockHost(anchor)
+	assert.deepEqual(selftest.dockHosts(), [anchor], 'the anchor is registered')
+	assert.equal(selftest.dockTakes('call-1'), true, 'a waiting panel docks by default')
+	selftest.undockPanel('call-1')
+	assert.equal(selftest.dockTakes('call-1'), false, 'an undocked panel stays in the stream')
+	assert.deepEqual(selftest.undockedPanels(), ['call-1'])
+
+	// The anchor going away (a session switch remounts the composer) must not
+	// leave a stale portal target behind.
+	selftest.removeDockHost(anchor)
+	assert.deepEqual(selftest.dockHosts(), [])
+	assert.equal(selftest.dockTakes('call-1'), false, 'no anchor means no docking')
+	assert.equal(selftest.DOCK_SLOT, 'conversation.input.overlay', 'docking targets the composer overlay')
+	selftest.resetDock()
+})
+
+step('the panel that is still waiting renders in the dock, its stream slot in one line', () => {
+	const selftest = mod.__selftest
+	selftest.resetDock()
+
+	// A fresh panel with no anchor: it renders in full, in the stream.
+	const spec = { title: '要重启吗', elements: [{ kind: 'text', text: '选一个' }] }
+	const stream = renderWith({ status: 'pending', spec })
+	assert.ok(classNames(stream).includes('iui-panel'), 'the undocked panel keeps its widgets')
+	assert.equal(classNames(stream).includes('iui-docked-line'), false, 'and no dock notice')
+
+	// A real anchor is a DOM node; the portal path is only taken when the host
+	// injected react-dom, which this stub deliberately does not — so the notice
+	// branch is exercised through the predicate instead.
+	selftest.addDockHost({ appendChild() {}, removeChild() {} })
+	assert.equal(selftest.dockTakes('call-pending'), true, 'with an anchor the panel is dockable')
+	selftest.undockPanel('call-pending')
+	assert.equal(selftest.dockTakes('call-pending'), false, 'and "keep it here" turns it off again')
+	selftest.resetDock()
+})
+
+step('revealPanel opens the folded step group before scrolling to a stream panel', () => {
+	const selftest = mod.__selftest
+	const clicks = []
+	const header = { getAttribute: () => 'false', click: () => { clicks.push(1) } }
+	const node = {
+		closest: () => ({ querySelector: () => header }),
+		scrollIntoView: () => {},
+		getAttribute: () => 'call-x',
+	}
+	// open it
+	assert.equal(selftest.expandStepGroup(node), true, 'the closed group is opened')
+	assert.equal(clicks.length, 1, 'by clicking its own header, exactly as a user would')
+
+	// already open: no click, no flicker
+	header.getAttribute = () => 'true'
+	assert.equal(selftest.expandStepGroup(node), true)
+	assert.equal(clicks.length, 1, 'an open group is left alone')
+
+	// not inside a step group at all: nothing happens, nothing throws
+	assert.equal(selftest.expandStepGroup({ closest: () => null }), false)
+	assert.equal(selftest.expandStepGroup(null), false, 'a missing node is not an error')
+})
+
+step('a panel settles itself when its record was answered elsewhere', () => {
+	const t = mod.__selftest
+	t.resetDock()
+
+	// The page polls /pending. First poll primes the list: two panels waiting.
+	t.resetAnnounce()
+	t.applyPending({ ok: true, pending: [
+		{ callId: 'mine', title: '本页这块' },
+		{ callId: 'other-tab', title: '别的标签页答了' },
+	] })
+	assert.equal(t.wasSettledElsewhere('other-tab'), false, 'the first poll only learns the list')
+
+	let settled = []
+	const stop = t.subscribeSettled((ids) => { settled = settled.concat(ids) })
+
+	// A later poll shows only one left: the other was settled somewhere else.
+	t.applyPending({ ok: true, pending: [{ callId: 'mine', title: '本页这块' }] })
+	assert.equal(t.wasSettledElsewhere('other-tab'), true, 'a vanished panel is recorded as settled elsewhere')
+	assert.equal(t.wasSettledElsewhere('mine'), false, 'the panel still in the list is untouched')
+	assert.deepEqual(settled, ['other-tab'], 'subscribers are told exactly which callId vanished')
+
+	// A retried callId that is waiting again works again.
+	t.applyPending({ ok: true, pending: [
+		{ callId: 'mine', title: '本页这块' },
+		{ callId: 'other-tab', title: '又出现了' },
+	] })
+	assert.equal(t.wasSettledElsewhere('other-tab'), false, 'a callId that is waiting again is cleared')
+
+	stop()
+	t.applyPending({ ok: true, pending: [{ callId: 'mine', title: '本页这块' }] })
+	assert.deepEqual(settled, ['other-tab'], 'an unsubscribed listener is never called again')
+	t.resetDock()
+	t.applyPending({ ok: true, pending: [] })
+})
+
+step('the fold control is present on a panel that is not docked', () => {
+	const t = mod.__selftest
+	t.resetDock()
+	const spec = { title: '长面板', elements: [{ kind: 'text', text: '正文' }] }
+
+	// No anchor mounted, so this panel is not docked — and it must still be
+	// foldable. A fold button gated on a looser predicate than the is-folded
+	// class is exactly how "the button does nothing" happens.
+	const tree = renderWith({ status: 'pending', spec })
+	const names = classNames(tree)
+	assert.equal(names.includes('is-folded'), false, 'a panel starts unfolded')
+	assert.ok(textOf(tree).includes('▴'), 'the fold control is present on an undocked panel')
+
+	// The same panel, folded: the class that hides the body must appear.
+	stateQueue.length = 0
+	const foldedValues = mod.__selftest.initialValues(spec)
+	// useState order: panel, values, valuesRef, busy, note, dockVersion, folded
+	stateQueue.push({ status: 'pending', spec }, foldedValues, { current: foldedValues }, false, '', 0, true)
+	const foldedTree = registrations[0].component({ callId: 'call-fold', toolName: 'interactive_ui', phase: 'start' })
+	assert.ok(classNames(foldedTree).includes('is-folded'), 'a folded panel carries the hiding class')
+	assert.equal(textOf(foldedTree).includes('正文'), true, 'the body stays mounted so values survive')
+})
+
+step('a panel whose stream slot never mounted is stood in for by the dock', () => {
+	const t = mod.__selftest
+	t.resetDock()
+	t.resetMounted()
+
+	// Host 0.3.0-rc.1 mounts a run_code sub-call only while its program row is
+	// open, so a panel opened from inside run_code has no mounted Panel at all.
+	// The registry is what lets DockAnchor notice and stand in for it.
+	assert.equal(t.slotMounted('call-a'), false, 'nothing is mounted before a slot renders')
+	t.noteMountedSlot('call-a')
+	assert.equal(t.slotMounted('call-a'), true, 'a mounted stream slot records itself')
+
+	// The stand-in must never double up: while the real slot is mounted the
+	// dock leaves the callId alone.
+	assert.equal(t.slotMounted('call-b'), false, 'an unrendered sub-call has no slot')
+
+	// Unmounting the slot hands the callId back to the dock, which is what makes
+	// the panel reappear above the composer when the user collapses the row.
+	t.forgetMountedSlot('call-a')
+	assert.equal(t.slotMounted('call-a'), false, 'an unmounted slot releases the callId')
+
+	// Two mounts of one callId (a re-render before the cleanup runs) must not
+	// let one unmount release a slot the other still holds.
+	t.noteMountedSlot('call-c')
+	t.noteMountedSlot('call-c')
+	t.forgetMountedSlot('call-c')
+	assert.equal(t.slotMounted('call-c'), true, 'the second mount keeps the slot alive')
+	t.forgetMountedSlot('call-c')
+	assert.equal(t.slotMounted('call-c'), false, 'the last unmount releases it')
+
+	// Subscribers hear about every change, so the dock re-renders promptly.
+	let heard = 0
+	const stop = t.subscribeMounted(() => { heard += 1 })
+	t.noteMountedSlot('call-d')
+	t.forgetMountedSlot('call-d')
+	stop()
+	t.noteMountedSlot('call-e')
+	assert.equal(heard, 2, 'both changes are announced, and none after unsubscribing')
+
+	// A callId with no mount is exactly the case the dock must cover, and a
+	// stand-in instance must not try to dock itself on top of that.
+	assert.equal(t.slotMounted('call-e'), true)
+	assert.equal(t.slotMounted('call-ghost'), false, 'the dock owns an unmounted callId')
+
+	t.resetMounted()
+	t.resetDock()
+})
+step('stacked panels keep only the newest body open', () => {
+	const t = mod.__selftest
+	t.resetDock()
+
+	// One anchor means docking is available; no panel has arrived yet.
+	t.addDockHost({ appendChild() {}, removeChild() {} })
+	assert.equal(t.newestDocked(), null, 'nothing docked yet')
+
+	t.noteDocked('first')
+	// noteDocked notifies and the pin order is the arrival order
+	assert.equal(t.newestDocked(), 'first', 'the only docked panel is the newest')
+	assert.deepEqual(t.dockOrder(), ['first'])
+
+	t.noteDocked('second')
+	assert.equal(t.newestDocked(), 'second', 'the later arrival takes the open slot')
+	assert.deepEqual(t.dockOrder(), ['first', 'second'], 'arrival order is preserved')
+
+	// Re-noting an existing panel must not reorder it: a state change on an old
+	// panel would otherwise promote it and collapse the one being answered.
+	t.noteDocked('first')
+	assert.deepEqual(t.dockOrder(), ['first', 'second'], 're-noting does not reorder')
+
+	// Answering one removes it, and the remaining panel becomes the newest.
+	t.forgetDocked('second')
+	assert.equal(t.newestDocked(), 'first', 'the survivor becomes the newest')
+	t.forgetDocked('first')
+	assert.equal(t.newestDocked(), null, 'an empty dock has no newest')
+	t.forgetDocked('never-there')
+
+	t.resetDock()
 })
 
 console.log('dsh-intelligent-ui client self-test')

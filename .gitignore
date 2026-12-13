@@ -7,6 +7,7 @@ Thumbs.db
 desktop.ini
 .DS_Store
 *~
+*.bak-*
 
 # 截图基线的比对产物（改样式时由 test/screenshot.mjs 写出）
 *.diff.png
